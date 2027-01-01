@@ -33,8 +33,10 @@ import androidx.media3.common.util.PlaybackRequestHeaders;
 import androidx.media3.common.util.TrackSelectionMatcher;
 import androidx.media3.common.util.TrackSelectionRestorer;
 import androidx.media3.common.util.TrackSelectionUtil;
+import androidx.media3.decoder.ffmpeg.FfmpegDolbyVisionP7FelRenderer;
 import androidx.media3.decoder.ffmpeg.FfmpegMotionInterpolationController;
 import androidx.media3.datasource.DataSource;
+import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.iso.IsoDiscPreparation;
 import androidx.media3.exoplayer.iso.IsoNavigationPlayerController;
 import androidx.media3.exoplayer.source.MediaSource.SideloadedSubtitleSupport;
@@ -47,6 +49,7 @@ import androidx.media3.mpvplayer.MpvPlayer.VideoOutputOption;
 import androidx.media3.transformer.AudioClipReader;
 import androidx.media3.ui.PlayerView;
 import androidx.media3.ui.danmaku.DanmakuConfig;
+import androidx.media3.ui.libass.LibassPlayerViewController.SubtitleDragTarget;
 
 import com.fongmi.android.tv.App;
 import com.fongmi.android.tv.Constant;
@@ -85,6 +88,7 @@ import com.fongmi.android.tv.server.LogSession;
 import com.fongmi.android.tv.setting.AudioTranslationSetting;
 import com.fongmi.android.tv.setting.DanmakuSetting;
 import com.fongmi.android.tv.setting.OutputSetting;
+import com.fongmi.android.tv.setting.OutputSetting.Anime4kMode;
 import com.fongmi.android.tv.setting.PlayerSetting;
 import com.fongmi.android.tv.setting.PreloadSetting;
 import com.fongmi.android.tv.setting.SpeedSetting;
@@ -132,6 +136,7 @@ public class PlayerManager implements ParseCallback {
     private final LiveSubtitleOverlay liveSubtitleOverlay = new LiveSubtitleOverlay();
     @Nullable private LiveBitmapTranslation liveBitmapTranslation;
     private PreloadRequest preloadRequest;
+    @Nullable private Integer suppressedRepeatMode;
     @Nullable private AudioLanguageChoice audioLanguageChoice;
     private PlayerEngine engine;
     private ParseJob parseJob;
@@ -204,8 +209,19 @@ public class PlayerManager implements ParseCallback {
     }
 
     @Nullable
+    public ExoPlayer getExoPlayer() {
+        return engine instanceof ExoPlayerEngine exo ? exo.getExoPlayer() : null;
+    }
+
+    @Nullable
+    public SubtitleDragTarget getSubtitleDragTarget(PlayerView view, float x, float y, float reach) {
+        return engine instanceof ExoPlayerEngine exo ? exo.getSubtitleDragTarget(view, x, y, reach) : null;
+    }
+
+    @Nullable
     public Player getVideoSettingEventSource() {
-        return engine instanceof ExoPlayerEngine exo ? exo.getExoPlayer() : player;
+        ExoPlayer exo = getExoPlayer();
+        return exo == null ? player : exo;
     }
 
     @Nullable
@@ -284,6 +300,7 @@ public class PlayerManager implements ParseCallback {
         trackSelectionRestorer.clear();
         initTrack = false;
         this.player = player;
+        if (suppressedRepeatMode != null) player.setRepeatMode(Player.REPEAT_MODE_OFF);
         callback.onPlayerRebuild(player);
     }
 
@@ -461,10 +478,6 @@ public class PlayerManager implements ParseCallback {
         return engine == null ? null : engine.getDecoderMode(trackType);
     }
 
-    public boolean supportsMpvAudioDecoderModes() {
-        return engine instanceof MpvPlayerEngine mpv && mpv.supportsAudioDecoderModes();
-    }
-
     public List<DecoderMode> getAvailableDecoderModes(@C.TrackType int trackType) {
         return engine == null ? List.of() : engine.getAvailableDecoderModes(trackType);
     }
@@ -561,6 +574,33 @@ public class PlayerManager implements ParseCallback {
         restartCurrent();
     }
 
+    public boolean isExoDeinterlacingEnabled() {
+        return engine instanceof ExoPlayerEngine exo && exo.isDeinterlacingEnabled();
+    }
+
+    public boolean canSetExoDeinterlacing(@Nullable Player source) {
+        if (isReleased() || isEmpty() || !(engine instanceof ExoPlayerEngine exo) || exo.getExoPlayer() != source) return false;
+        return exo.canEnableDeinterlacing() && (exo.isDeinterlacingEnabled() || getPreferredDecoderName(C.TRACK_TYPE_VIDEO).isEmpty());
+    }
+
+    public void setExoDeinterlacing(@Nullable Player source, boolean enabled) {
+        if (engine instanceof ExoPlayerEngine exo && canSetExoDeinterlacing(source)) exo.setDeinterlacingEnabled(enabled);
+    }
+
+    public void setVulkanEnabled(@Nullable Player source, boolean enabled) {
+        if (isReleased() || source == null || source != getVideoSettingEventSource() || OutputSetting.isMpvVulkan() == enabled) return;
+        OutputSetting.putMpvVulkan(enabled);
+        if (isEmpty()) return;
+        if (source instanceof ExoPlayer exo && switchFelOutput(exo, enabled)) return;
+        restartCurrent();
+    }
+
+    private boolean switchFelOutput(ExoPlayer exo, boolean enabled) {
+        FfmpegMotionInterpolationController motion = getExoMotionController();
+        if (motion == null || motion.isUpdatePending() || motion.getTargetFps() != 0) return false;
+        return FfmpegDolbyVisionP7FelRenderer.maybeSetVulkanEnabled(exo, enabled);
+    }
+
     public ListenableFuture<Void> setMpvVideoOutput(@Nullable Player source, VideoOutputOption option, boolean enabled) {
         if (isReleased() || !(engine instanceof MpvPlayerEngine mpv) || mpv.getPlayer() != source) return Futures.immediateCancelledFuture();
         return mpv.setVideoOutput(option, enabled);
@@ -569,6 +609,16 @@ public class PlayerManager implements ParseCallback {
     @Nullable
     public Boolean getPendingMpvVideoOutput(@Nullable Player source, VideoOutputOption option) {
         return engine instanceof MpvPlayerEngine mpv && mpv.getPlayer() == source ? mpv.getPendingVideoOutput(option) : null;
+    }
+
+    public ListenableFuture<Void> setMpvAnime4k(@Nullable Player source, Anime4kMode mode) {
+        if (isReleased() || !(engine instanceof MpvPlayerEngine mpv) || mpv.getPlayer() != source) return Futures.immediateCancelledFuture();
+        return mpv.setAnime4k(mode);
+    }
+
+    @Nullable
+    public ListenableFuture<Void> getMpvAnime4kChange(@Nullable Player source) {
+        return engine instanceof MpvPlayerEngine mpv && mpv.getPlayer() == source ? mpv.getAnime4kChange() : null;
     }
 
     public ListenableFuture<Void> setAudioPassThrough(@Nullable Player source, boolean enabled) {
@@ -643,6 +693,10 @@ public class PlayerManager implements ParseCallback {
 
     public boolean isEndingManaged() {
         return engine != null && engine.isEndingManaged();
+    }
+
+    public void setEndingPreview(boolean preview) {
+        if (spec != null && engine != null) engine.setCurrentEnding(preview ? 0 : spec.getEnding());
     }
 
     public String getDurationTime() {
@@ -1652,11 +1706,27 @@ public class PlayerManager implements ParseCallback {
     }
 
     public boolean isRepeatOne() {
-        return player.getRepeatMode() == Player.REPEAT_MODE_ONE;
+        return (suppressedRepeatMode == null ? player.getRepeatMode() : suppressedRepeatMode) == Player.REPEAT_MODE_ONE;
     }
 
     public void setRepeatOne(boolean repeat) {
-        player.setRepeatMode(repeat ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF);
+        setRepeatMode(repeat ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF);
+    }
+
+    public void setRepeatMode(@Player.RepeatMode int repeatMode) {
+        if (suppressedRepeatMode != null) suppressedRepeatMode = repeatMode;
+        else player.setRepeatMode(repeatMode);
+    }
+
+    public void setEpisodeRepeatSuppressed(boolean suppressed) {
+        if (suppressed && suppressedRepeatMode == null) {
+            suppressedRepeatMode = player.getRepeatMode();
+            player.setRepeatMode(Player.REPEAT_MODE_OFF);
+        } else if (!suppressed && suppressedRepeatMode != null) {
+            int repeatMode = suppressedRepeatMode;
+            suppressedRepeatMode = null;
+            player.setRepeatMode(repeatMode);
+        }
     }
 
     public void replay(long positionMs) {
@@ -1776,7 +1846,7 @@ public class PlayerManager implements ParseCallback {
         PlayerEngine.Type previousType = engine.getType();
         PlaybackSnapshot snapshot = capturePlaybackSnapshot();
         boolean iso = IsoDiscPreparation.isIso(MediaItemFactory.from(spec));
-        ensureEngine(spec.checkUa());
+        ensureEngine(spec.checkUa(), isExoDeinterlacingEnabled());
         boolean engineChanged = previousType != engine.getType();
         spec.setIsoEdition(iso ? snapshot.getEditionForRestart(engineChanged) : null);
         long startPositionMs = prepareSourceRestart(snapshot, engineChanged);
@@ -1789,6 +1859,7 @@ public class PlayerManager implements ParseCallback {
     }
 
     private PlaybackSnapshot capturePlaybackSnapshot() {
+        callback.onPlaybackRestarting();
         SubtitleOffsets offsets = player.isCommandAvailable(Player.COMMAND_GET_TEXT_OFFSET) ? getSubtitleOffsets() : null;
         return PlaybackSnapshot.fromPlayer(player, getPosition(), offsets);
     }
@@ -1807,14 +1878,14 @@ public class PlayerManager implements ParseCallback {
         startupTimeout.start(player, timeoutMs, this::onPlayTimeout);
     }
 
-    private void ensureEngine(PlaySpec spec) {
+    private void ensureEngine(PlaySpec spec, boolean deinterlacingEnabled) {
         if (isMpvDrmFailedSource(spec)) {
-            if (engine.getType() != PlayerEngine.Type.EXO || engine.needsRebuild()) replaceEngine(PlayerEngineFactory.create(PlayerEngine.Type.EXO, listener));
+            if (engine.getType() != PlayerEngine.Type.EXO || engine.needsRebuild()) replaceEngine(PlayerEngineFactory.create(PlayerEngine.Type.EXO, listener, deinterlacingEnabled));
             return;
         }
         mpvDrmFailedItem = null;
         if (PlayerEngineFactory.matches(engine, spec)) return;
-        replaceEngine(PlayerEngineFactory.create(spec, listener));
+        replaceEngine(PlayerEngineFactory.create(spec, listener, deinterlacingEnabled));
     }
 
     private boolean isMpvDrmFailedSource(PlaySpec spec) {
@@ -1931,7 +2002,7 @@ public class PlayerManager implements ParseCallback {
         boolean newContent = newMedia && (current == null || !TextUtils.equals(current.mediaId, spec.getKey()));
         boolean playWhenReady = player.getPlayWhenReady();
         AudioEpisodeTranslation episode = audioEpisodeTranslation;
-        ensureEngine(spec.checkUa());
+        ensureEngine(spec.checkUa(), !newMedia && isExoDeinterlacingEnabled());
         if (newMedia) {
             audioEpisodeTranslation = episode;
             timeshift.start(spec);
@@ -2074,6 +2145,9 @@ public class PlayerManager implements ParseCallback {
         }
 
         default void onPreloadTransition(Object tag, long oldPositionMs, long oldDurationMs) {
+        }
+
+        default void onPlaybackRestarting() {
         }
 
         void onPrepare();
